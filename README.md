@@ -64,15 +64,52 @@ cd /home/novoidha/Desktop/Space/novoid-ai
 - Thread pool sử dụng **4 thread** (physical cores).
 - Max tokens: 1024, Temp: 0.2, Context: 4096.
 
-## 📊 Colab (Google Colab)
+## ⚙️ Nguyên tắc cốt lõi (Static-First, Zero Fabrication)
 
-Repo chứa sẵn **2 file** để chạy nhanh trong Google Colab:
+| Nguyên tắc | Hành vi bắt buộc |
+| :--- | :--- |
+| **Static-First** | Dùng `ast.literal_eval`, `ast.parse`, mô phỏng stack cục bộ |
+| **Chokepoint-Driven** | Truy thắc tới `PyEval_EvalCode`, `CodeType`, VM loop rồi lần ngược |
+| **Invariant Anchoring** | Bám vào header nén, hằng số LCG/Xorshift, stdlib ABI |
+| **Zero Fabrication** | Mọi dòng code phải truy vết về bytecode / pool thật |
 
-- `colab_setup.py` — script Python dạng thụt lệnh (có thể chạy bằng `exec(open('colab_setup.py').read())` hoặc dán từng đoạn vào notebook).
-- `colab_novoid.ai.md` — hướng dẫn từng bước dưới dạng markdown (copy từng cell).
-- `novoid_colab.ipynb` — notebook Jupyter hoàn chỉnh, import vào Colab bằng **File → Upload notebook**.
+## 📥 Tải model tự động từ Hugging Face
 
-Nội dung notebook gồm: clone repo → cài Rust/cargo → build release → copy model → (tùy chọn) embed model → chạy chat. Lưu ý: build từ source cần vài phút; nếu đã có binary đầy đủ, bạn có thể bỏ qua các bước build/embed.
+- Đặt biến môi trường `HF_TOKEN` (token của bạn) và `HF_REPO` (tên repo trên Hugging Face, ví dụ `hanovoid/novoid-qwen3-q4-0`).
+- Khi chạy `cargo build --release`, script `build.rs` sẽ tự động tải file `.asmbin` về `/home/novoidha/Documents/huggingface/` và copy vào `models/` trong workspace.
+- Sau đó binary sẽ embed model và bạn có thể chạy `./novoid-ai` ngay lập tức.
+
+> **Lưu ý:** Nếu không đặt `HF_TOKEN`/`HF_REPO`, script sẽ dùng model đã có trong `models/` (cần có file `qwen3-1.7b-sushi-coder-q4_0.asmbin` tại đó).
+
+## 🚀 Cài đặt & Chạy
+
+```bash
+# 1. Đảm bảo bạn đang ở thư mục dự án
+cd /home/novoidha/Desktop/Space/novoid-ai
+
+# 2. Chạy chat ngay (model đã nhúng)
+./novoid-ai -p "Xin chào!" -n 20
+
+# 3. Chạy prompt cụ thể
+./novoid-ai -p "Viết hàm Python tính Fibonacci" -n 30
+
+# 4. Thay đổi model khác (chỉ khi muốn):
+./novoid-ai --embed models/<mô-định> -o ./novoid-ai
+```
+
+### Hiệu năng (i5‑10300H, 4 nhân vật lý, AVX2+FMA+F16C)
+
+| Model | Quant | Decode (tok/s) |
+|-------|-------|----------------|
+| Qwen3‑0.6B (Q8_0) | — | ~35–40 |
+| Qwen3‑1.7B (Q4_0) | — | ~17–18 |
+| Qwen3‑1.7B (Q8_0) | — | ~13–14 |
+
+## ⚡ Hiệu suất & Thread Pool
+
+- CPU: i5‑10300H, 4 cores vật lý, AVX2 + FMA + F16C.
+- Thread pool sử dụng **4 thread** (physical cores).
+- Max tokens: 1024, Temp: 0.2, Context: 4096.
 
 ## ⚙️ Nguyên tắc cốt lõi (Static-First, Zero Fabrication)
 
