@@ -64,6 +64,16 @@ cd /home/novoidha/Desktop/Space/novoid-ai
 - Thread pool sử dụng **4 thread** (physical cores).
 - Max tokens: 1024, Temp: 0.2, Context: 4096.
 
+## 📊 Colab (Google Colab)
+
+Repo chứa sẵn **2 file** để chạy nhanh trong Google Colab:
+
+- `colab_setup.py` — script Python dạng thụt lệnh (có thể chạy bằng `exec(open('colab_setup.py').read())` hoặc dán từng đoạn vào notebook).
+- `colab_novoid.ai.md` — hướng dẫn từng bước dưới dạng markdown (copy từng cell).
+- `novoid_colab.ipynb` — notebook Jupyter hoàn chỉnh, import vào Colab bằng **File → Upload notebook**.
+
+Nội dung notebook gồm: clone repo → cài Rust/cargo → build release → copy model → (tùy chọn) embed model → chạy chat. Lưu ý: build từ source cần vài phút; nếu đã có binary đầy đủ, bạn có thể bỏ qua các bước build/embed.
+
 ## ⚙️ Nguyên tắc cốt lõi (Static-First, Zero Fabrication)
 
 | Nguyên tắc | Hành vi bắt buộc |
