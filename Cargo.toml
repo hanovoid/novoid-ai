@@ -1,0 +1,14 @@
+[package]
+name = "novoid-ai"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust self-contained LLM.ASM runner with embedded Qwen3 model and instant AI chat"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
