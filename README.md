@@ -43,6 +43,7 @@ novoid-ai/
 ├── Cargo.toml              # Crate manifest (zero external dependencies, LTO thin)
 ├── build.rs                # Tự động tải model từ HF (nếu có HF_TOKEN/HF_REPO) & embed khi release
 ├── opencode.json           # Cấu hình OpenCode trỏ trực tiếp tới Novoid AI API (http://127.0.0.1:8000/v1)
+├── install-opencode.sh     # Script cài đặt opencode.json vào ~/.config/opencode/opencode.json
 ├── start-api.sh            # Script build (nếu cần) và khởi chạy novoid-api
 ├── .cargo/config.toml      # Cấu hình rustflags (-C target-cpu=native)
 └── src/
@@ -78,13 +79,13 @@ novoid-ai/
    ```
    *(Server sẽ lắng nghe tại `http://127.0.0.1:8000/v1`, giữ sẵn model trong RAM và bật `<think>` mặc định. Có thể tắt `<think>` bằng `NOVOID_THINK=0 ./start-api.sh`.)*
 
-2. **Chạy OpenCode tại thư mục dự án (hoặc copy `opencode.json` vào `~/.config/opencode/opencode.json`):**
+2. **Cài đặt cấu hình `opencode.json` và chạy OpenCode:**
    ```bash
-   # Dùng trực tiếp opencode.json trong repo
-   opencode
+   # Cài đặt opencode.json vào ~/.config/opencode/opencode.json (tự backup file cũ nếu có)
+   ./install-opencode.sh
 
-   # Hoặc copy cấu hình global cho mọi thư mục
-   mkdir -p ~/.config/opencode && cp opencode.json ~/.config/opencode/opencode.json
+   # Sau đó mở OpenCode ở bất kỳ thư mục nào
+   opencode
    ```
    File [opencode.json](opencode.json) đã cấu hình sẵn provider `novoid` (`@ai-sdk/openai-compatible`) và model mặc định `novoid/novoid-ai`.
 
