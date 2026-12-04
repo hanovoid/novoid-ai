@@ -1,130 +1,107 @@
-# ⚡ Novoid-AI — Chạy LLM.ASM Thuần Rust với Model Nhúng
+<div align="center">
 
-**Hệ thống chạy model LLM.ASM (`.asmbin`) bằng Rust thuần, nhúng trực tiếp model vào binary, hỗ trợ chat tiếng Việt, chặn các ký tự Trung Quốc (anti-CJK ON), và kích hoạt mode `/think` reasoning.**
+# ⚡ Novoid AI
 
-## 📖 Mục đích & Kiến trúc
+**Engine chạy LLM thuần Rust (zero external crates) — nhúng trực tiếp mô hình Qwen3 `.asmbin` vào binary thực thi, hỗ trợ chat tiếng Việt, mặc định bật suy luận `<think>` và tích hợp sẵn OpenAI-compatible HTTP API.**
 
-```mermaid
-flowchart LR
-    Agent["🤖 AI Coding Agent"] -->|"Nạp rule"| Runner["⚡ novoid-ai<br/>Pure-Rust LLM.ASM Runner"]
-    Runner --> Binary["📦 binary self-contained"]
-    Binary --> Model["🧠 .asmbin model (Q4_0) embedded"]
-    Model --> Chat["💬 Chat Vietnamese (anti-CJK ON)"]
-```
+[![Rust](https://img.shields.io/badge/Rust-2021-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero_External_Crates-10B981?style=for-the-badge)](Cargo.toml)
+[![SIMD](https://img.shields.io/badge/CPU-AVX2_%2B_FMA_%2B_F16C-4f46e5?style=for-the-badge)](src/q8.rs)
+[![OpenAI API](https://img.shields.io/badge/API-OpenAI_Compatible-0F172A?style=for-the-badge)](src/bin/novoid-api.rs)
 
-### Các lệnh chat được bật mặc định
-- `/think` – chế độ suy nghĩ (reasoning)
-- `/nothink`
-- `/system <prompt>`
-- `/cjk`
-- `/clear`
-- `/temp <f>` (temp tokens)
-- `/quit`
-
-## 🏗️ Cấu trúc thư mục
-
-```
-novoid-ai/
-├── src/            # asmbin.rs, engine.rs, main.rs, pretok.rs, q8.rs, tokenizer.rs
-├── models/        # qwen3-1.7b-sushi-coder-q4_0.asmbin (≈933 MiB, đã nhúng vào binary)
-├── Cargo.toml
-├── Cargo.lock
-└── novoid-ai     # binary đã nhúng model (≈934 MiB)
-```
-
-> **Lưu ý:** File `models/qwen3-1.7b-sushi-coder-q4_0.asmbin` và thư mục `novoid-ai` (binary) đều nằm trong `.gitignore` (`target/`, `models/`, `novoid-ai`), nên chúng **không được đẩy lên GitHub**. Để dùng trên máy local, chỉ cần sao chép file model vào thư mục này hoặc tải từ Hugging Face nếu cần.
-
-## 🚀 Cài đặt & Chạy
-
-```bash
-# 1. Đảm bảo bạn đang ở thư mục dự án
-cd /home/novoidha/Desktop/Space/novoid-ai
-
-# 2. Chạy chat ngay (model đã nhúng)
-./novoid-ai -p "Xin chào!" -n 20
-
-# 3. Chạy prompt cụ thể
-./novoid-ai -p "Viết hàm Python tính Fibonacci" -n 30
-
-# 4. Thay đổi model khác (chỉ khi muốn):
-./novoid-ai --embed models/<mô-định> -o ./novoid-ai
-```
-
-### Hiệu năng (i5‑10300H, 4 nhân vật lý, AVX2+FMA+F16C)
-
-| Model | Quant | Decode (tok/s) |
-|-------|-------|----------------|
-| Qwen3‑0.6B (Q8_0) | — | ~35–40 |
-| Qwen3‑1.7B (Q4_0) | — | ~17–18 |
-| Qwen3‑1.7B (Q8_0) | — | ~13–14 |
-
-## ⚡ Hiệu suất & Thread Pool
-
-- CPU: i5‑10300H, 4 cores vật lý, AVX2 + FMA + F16C.
-- Thread pool sử dụng **4 thread** (physical cores).
-- Max tokens: 1024, Temp: 0.2, Context: 4096.
-
-## ⚙️ Nguyên tắc cốt lõi (Static-First, Zero Fabrication)
-
-| Nguyên tắc | Hành vi bắt buộc |
-| :--- | :--- |
-| **Static-First** | Dùng `ast.literal_eval`, `ast.parse`, mô phỏng stack cục bộ |
-| **Chokepoint-Driven** | Truy thắc tới `PyEval_EvalCode`, `CodeType`, VM loop rồi lần ngược |
-| **Invariant Anchoring** | Bám vào header nén, hằng số LCG/Xorshift, stdlib ABI |
-| **Zero Fabrication** | Mọi dòng code phải truy vết về bytecode / pool thật |
-
-## 📥 Tải model tự động từ Hugging Face
-
-- Đặt biến môi trường `HF_TOKEN` (token của bạn) và `HF_REPO` (tên repo trên Hugging Face, ví dụ `hanovoid/novoid-qwen3-q4-0`).
-- Khi chạy `cargo build --release`, script `build.rs` sẽ tự động tải file `.asmbin` về `/home/novoidha/Documents/huggingface/` và copy vào `models/` trong workspace.
-- Sau đó binary sẽ embed model và bạn có thể chạy `./novoid-ai` ngay lập tức.
-
-> **Lưu ý:** Nếu không đặt `HF_TOKEN`/`HF_REPO`, script sẽ dùng model đã có trong `models/` (cần có file `qwen3-1.7b-sushi-coder-q4_0.asmbin` tại đó).
-
-## 🚀 Cài đặt & Chạy
-
-```bash
-# 1. Đảm bảo bạn đang ở thư mục dự án
-cd /home/novoidha/Desktop/Space/novoid-ai
-
-# 2. Chạy chat ngay (model đã nhúng)
-./novoid-ai -p "Xin chào!" -n 20
-
-# 3. Chạy prompt cụ thể
-./novoid-ai -p "Viết hàm Python tính Fibonacci" -n 30
-
-# 4. Thay đổi model khác (chỉ khi muốn):
-./novoid-ai --embed models/<mô-định> -o ./novoid-ai
-```
-
-### Hiệu năng (i5‑10300H, 4 nhân vật lý, AVX2+FMA+F16C)
-
-| Model | Quant | Decode (tok/s) |
-|-------|-------|----------------|
-| Qwen3‑0.6B (Q8_0) | — | ~35–40 |
-| Qwen3‑1.7B (Q4_0) | — | ~17–18 |
-| Qwen3‑1.7B (Q8_0) | — | ~13–14 |
-
-## ⚡ Hiệu suất & Thread Pool
-
-- CPU: i5‑10300H, 4 cores vật lý, AVX2 + FMA + F16C.
-- Thread pool sử dụng **4 thread** (physical cores).
-- Max tokens: 1024, Temp: 0.2, Context: 4096.
-
-## ⚙️ Nguyên tắc cốt lõi (Static-First, Zero Fabrication)
-
-| Nguyên tắc | Hành vi bắt buộc |
-| :--- | :--- |
-| **Static-First** | Dùng `ast.literal_eval`, `ast.parse`, mô phỏng stack cục bộ |
-| **Chokepoint-Driven** | Truy thắc tới `PyEval_EvalCode`, `CodeType`, VM loop rồi lần ngược |
-| **Invariant Anchoring** | Bám vào header nén, hằng số LCG/Xorshift, stdlib ABI |
-| **Zero Fabrication** | Mọi dòng code phải truy vết về bytecode / pool thật |
+</div>
 
 ---
 
-*Build từ source (không embed):*
-```bash
-cargo build --release   # tạo target/release/novoid-ai (≈563 KB, chưa có model)
-./target/release/novoid-ai --embed models/qwen3-1.7b-sushi-coder-q4_0.asmbin -o ./novoid-ai
+## 🏗️ Kiến trúc hoạt động
+
+```mermaid
+flowchart LR
+    User["👤 Người dùng / Client"] -->|"CLI Chat / One-shot"| CLI["⚡ novoid-ai<br/>Pure-Rust LLM.ASM Runner"]
+    Client["💻 HTTP Client (OpenAI SDK / curl)"] -->|"POST /v1/chat/completions (SSE)"| API["🌐 novoid-api<br/>In-RAM HTTP/1.1 Server"]
+    CLI --> Engine["🧠 novoid_ai Core<br/>Engine • Q8/Q4 SIMD • BPE • mmap"]
+    API --> Engine
+    Engine -->|"Zero-copy mmap / MADV_HUGEPAGE"| Model["📦 .asmbin Model (Q4_0 / Q8_0)"]
 ```
-Sau đó chạy `./novoid-ai` để có binary đầy đủ.
+
+* **Lõi `novoid_ai` (`src/lib.rs`, `src/engine.rs`, `src/q8.rs`, `src/asmbin.rs`, `src/tokenizer.rs`, `src/pretok.rs`):**
+  * Viết hoàn toàn bằng **Rust `std` (không dùng crate ngoài)**, tối ưu riêng cho CPU `x86_64` với các kernel **`AVX2 + FMA + F16C`** (`dot_row_q8_avx2`, `dot_row_q4_0_avx2`, `quantize_into_avx2`) và fallback scalar.
+  * Tự cài đặt **Qwen3 Transformer** (RMSNorm, QK-Norm, RoPE, Grouped-Query Attention với KV-cache, SwiGLU), batched prefill (tối đa 32 token/lần) và `ThreadPool` lock-free spin-then-park tự nhận diện số nhân vật lý.
+  * Tự cài đặt **pre-tokenizer & BPE tokenizer** đọc trực tiếp từ `.asmbin` cùng `StreamDecoder` ghép UTF-8 đa byte không vỡ dấu tiếng Việt, kết hợp bộ lọc **anti-CJK** chặn ký tự tiếng Trung.
+* **Binary CLI `novoid-ai` (`src/main.rs`):**
+  * Hỗ trợ **tự nhúng model** (`--embed`) vào cuối file thực thi ELF kèm trailer 32-byte `NOVOID_ASMBIN_V1`. Khi chạy, binary nạp payload từ `/proc/self/exe` vào vùng nhớ anonymous `MADV_HUGEPAGE`.
+  * Chạy không tham số sẽ mở ngay **chat tương tác tiếng Việt** giữ KV-cache nhiều lượt, mặc định bật `<think>`.
+* **HTTP Server `novoid-api` (`src/bin/novoid-api.rs`):**
+  * Server HTTP/1.1 thuần `std::net::TcpListener`, giữ sẵn model & `Engine` trong RAM, cung cấp `GET /health`, `GET /v1/models` và `POST /v1/chat/completions` (hỗ trợ cả `stream: false` lẫn `stream: true` SSE).
+
+---
+
+## 📂 Cấu trúc Repository
+
+```text
+novoid-ai/
+├── Cargo.toml              # Crate manifest (zero external dependencies, LTO thin)
+├── build.rs                # Tự động tải model từ HF (nếu có HF_TOKEN/HF_REPO) & embed khi release
+├── .cargo/config.toml      # Cấu hình rustflags (-C target-cpu=native)
+└── src/
+    ├── lib.rs              # Export module lõi, sampler (Top-K/Top-P), prompt builder & DEFAULT_SYSTEM_PROMPT
+    ├── main.rs             # CLI chat tương tác, one-shot (-p) & model embedder (--embed)
+    ├── asmbin.rs           # Zero-copy mmap / MADV_HUGEPAGE .asmbin loader & ELF embedder
+    ├── engine.rs           # Qwen3 Transformer forward pass, batched prefill & KV-cache
+    ├── q8.rs               # Kernel SIMD AVX2+FMA+F16C (Q8_0 / Q4_0) & lock-free ThreadPool
+    ├── tokenizer.rs        # BPE encoder/decoder đọc từ .asmbin, anti-CJK mask & StreamDecoder
+    ├── pretok.rs           # Pure-Rust Qwen3 Unicode pre-tokenizer
+    └── bin/
+        └── novoid-api.rs   # OpenAI-compatible HTTP/1.1 server (in-RAM, hỗ trợ SSE streaming)
+```
+
+---
+
+## ✨ Tính năng & Lệnh hỗ trợ
+
+| Thành phần | Chức năng chính | Mặc định |
+| :--- | :--- | :--- |
+| **Chat CLI (`novoid-ai`)** | Giao diện chat tiếng Việt nhiều lượt giữ KV-cache (`/think`, `/nothink`, `/clear`, `/temp`, `/system`, `/cjk`, `/quit`) | `think=ON`, `anti-CJK=ON`, `ctx=4096`, `temp=0.2` |
+| **One-shot (`-p`)** | Chạy nhanh một prompt rồi thoát (`./novoid-ai -p "Câu hỏi" -n 256`) | `max_tokens=1024` |
+| **Embedder (`--embed`)** | Nhúng trực tiếp file `.asmbin` vào binary ELF để chạy độc lập | Trailer `NOVOID_ASMBIN_V1` |
+| **HTTP API (`novoid-api`)** | `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE & non-stream) | `127.0.0.1:8000`, `think=ON` |
+
+---
+
+## 🛠️ Build & Chạy Local
+
+1. **Chuẩn bị model `.asmbin`:**
+   Đặt file model (ví dụ `qwen3-1.7b-sushi-coder-q4_0.asmbin`) vào thư mục `models/`, hoặc thiết lập `HF_TOKEN` và `HF_REPO` để `build.rs` tự tải khi build release.
+
+2. **Build từ mã nguồn Rust:**
+   ```bash
+   git clone https://github.com/hanovoid/novoid-ai.git
+   cd novoid-ai
+   cargo build --release --bin novoid-ai --bin novoid-api
+   ```
+
+3. **Chạy CLI Chat / One-shot:**
+   ```bash
+   # Mở chat tương tác (mặc định bật <think>)
+   ./target/release/novoid-ai
+
+   # Hoặc chạy 1 câu hỏi nhanh
+   ./target/release/novoid-ai -p "Xin chào, bạn là ai?" -n 256
+   ```
+
+4. **Chạy OpenAI-compatible HTTP API (`novoid-api`):**
+   ```bash
+   ./target/release/novoid-api --addr 127.0.0.1:8000
+   ```
+   Gọi thử qua `curl`:
+   ```bash
+   curl -s -X POST http://127.0.0.1:8000/v1/chat/completions \
+     -H "Content-Type: application/json" \
+     -d '{"model":"novoid-ai","messages":[{"role":"user","content":"Xin chào!"}],"max_tokens":256}'
+   ```
+
+---
+
+<div align="center">
+  <sub>Sáng lập & phát triển bởi <strong>Novoid Hà</strong> · <a href="https://github.com/hanovoid/novoid-ai">hanovoid/novoid-ai</a></sub>
+</div>

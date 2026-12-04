@@ -1,31 +1,16 @@
-mod asmbin;
-mod engine;
-mod pretok;
-mod q8;
-mod tokenizer;
-
-use asmbin::{embed_model_into_binary, AsmBin};
-use engine::Engine;
-use q8::ThreadPool;
+use novoid_ai::asmbin::{embed_model_into_binary, AsmBin};
+use novoid_ai::engine::{self, Engine};
+use novoid_ai::q8::ThreadPool;
+use novoid_ai::tokenizer::{AsmTokenizer, StreamDecoder};
+use novoid_ai::{
+    apply_penalties_and_masks, build_system_tokens, build_turn_tokens, push_rep_window, sample,
+    Rng, DEFAULT_SYSTEM_PROMPT, IM_END, NL, THINK_END, THINK_START,
+};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
-use tokenizer::{AsmTokenizer, StreamDecoder};
-
-const IM_START: u32 = 151644;
-const IM_END: u32 = 151645;
-const SYSTEM: u32 = 8948;
-const USER: u32 = 872;
-const ASSISTANT: u32 = 77091;
-const NL: u32 = 198;
-const THINK_START: u32 = 151667;
-const THINK_END: u32 = 151668;
-const NL2: u32 = 271;
-
-const DEFAULT_SYSTEM_PROMPT: &str =
-    "Bạn là trợ lý lập trình AI. Hãy trả lời đúng trọng tâm, viết code sạch đẹp và giải thích ngắn gọn bằng tiếng Việt.";
 
 struct Args {
     model: Option<String>,
@@ -70,29 +55,14 @@ impl Default for Args {
             temp: 0.2,
             top_p: 0.9,
             seed: 42,
-            think: false,
+            think: true,
             dump_logits: None,
             print_tokens: false,
         }
     }
 }
 
-/// Exact clone of `sample_top_p` xorshift64* PRNG from `shared/math.asm`.
-struct Rng(u64);
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(if seed == 0 { 1 } else { seed })
-    }
-    fn next_f32(&mut self) -> f32 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        let z = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        ((z >> 40) as f32) * (1.0 / 16777216.0)
-    }
-}
+
 
 fn main() {
     if let Err(e) = run() {
@@ -291,32 +261,7 @@ fn prefill_kv_only(
     engine.prefill_tokens(pool, scratch, ids, start_pos, None)
 }
 
-fn apply_penalties_and_masks(
-    logits: &mut [f32],
-    cjk_mask: Option<&[bool]>,
-    recent_tokens: &[u32],
-    rep_penalty: f32,
-) {
-    if let Some(mask) = cjk_mask {
-        for (id, &is_cjk) in mask.iter().enumerate() {
-            if is_cjk {
-                logits[id] = f32::NEG_INFINITY;
-            }
-        }
-    }
-    if rep_penalty > 1.0 {
-        for &tok in recent_tokens {
-            let idx = tok as usize;
-            if idx < logits.len() && logits[idx].is_finite() {
-                if logits[idx] > 0.0 {
-                    logits[idx] /= rep_penalty;
-                } else {
-                    logits[idx] *= rep_penalty;
-                }
-            }
-        }
-    }
-}
+
 
 fn stream_decode(
     args: &Args,
@@ -346,17 +291,7 @@ fn stream_decode(
         }
         generated.push(next);
         // Only penalize non-special, non-ASCII-digit/punctuation tokens that were already generated
-        if next < 151643 {
-            let b = tok.token_bytes(next);
-            let is_num_or_short_punct =
-                b.iter().all(|&c| c.is_ascii_digit() || c.is_ascii_whitespace() || c.is_ascii_punctuation());
-            if !is_num_or_short_punct && !history_window.contains(&next) {
-                history_window.push(next);
-                if history_window.len() > 64 {
-                    history_window.remove(0);
-                }
-            }
-        }
+        push_rep_window(tok, &mut history_window, next);
 
         let piece = if next == THINK_START {
             "<think>".to_string()
@@ -604,132 +539,7 @@ fn chat_loop(
     Ok(())
 }
 
-/// `<|im_start|>system\n{system}<|im_end|>\n`
-fn build_system_tokens(tok: &AsmTokenizer, system: &str, use_pretok: bool) -> Vec<u32> {
-    let mut ids = Vec::with_capacity(system.len() + 8);
-    ids.extend_from_slice(&[IM_START, SYSTEM, NL]);
-    ids.extend(tok.encode(system, use_pretok));
-    ids.extend_from_slice(&[IM_END, NL]);
-    ids
-}
 
-/// Builds a Qwen3 chat turn prompt:
-/// `<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n`
-/// - When `!think`: appends `<think>\n\n</think>\n\n`
-/// - When `think && !parity_mode`: appends `<think>\n` so the model starts reasoning immediately.
-fn build_turn_tokens(
-    tok: &AsmTokenizer,
-    user: &str,
-    think: bool,
-    use_pretok: bool,
-    parity_mode: bool,
-) -> Vec<u32> {
-    let mut ids = Vec::with_capacity(user.len() + 16);
-    ids.extend_from_slice(&[IM_START, USER, NL]);
-    ids.extend(tok.encode(user, use_pretok));
-    ids.extend_from_slice(&[IM_END, NL, IM_START, ASSISTANT, NL]);
-    if !think {
-        ids.extend_from_slice(&[THINK_START, NL2, THINK_END, NL2]);
-    } else if !parity_mode {
-        ids.extend_from_slice(&[THINK_START, NL]);
-    }
-    ids
-}
-
-fn sample(logits: &[f32], temp: f32, top_p: f32, rng: &mut Rng) -> usize {
-    if temp <= 0.0 {
-        let mut best = 0usize;
-        let mut bv = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > bv {
-                bv = v;
-                best = i;
-            }
-        }
-        return best;
-    }
-
-    // Top-K = 40 pre-filtering before softmax for speed and higher coherence.
-    // Uses a fixed-size candidate array (no heap allocation per token).
-    const TOP_K: usize = 40;
-    let mut cand: Vec<(f32, u32)> = Vec::with_capacity(TOP_K);
-    let mut min_pos = 0usize;
-    let mut min_val = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if !v.is_finite() {
-            continue;
-        }
-        if cand.len() < TOP_K {
-            cand.push((v, i as u32));
-            if cand.len() == TOP_K {
-                // find current minimum once the array is full
-                min_pos = 0;
-                min_val = cand[0].0;
-                for (j, c) in cand.iter().enumerate() {
-                    if c.0 < min_val {
-                        min_val = c.0;
-                        min_pos = j;
-                    }
-                }
-            }
-        } else if v > min_val {
-            cand[min_pos] = (v, i as u32);
-            min_pos = 0;
-            min_val = cand[0].0;
-            for (j, c) in cand.iter().enumerate() {
-                if c.0 < min_val {
-                    min_val = c.0;
-                    min_pos = j;
-                }
-            }
-        }
-    }
-    if cand.is_empty() {
-        return 0;
-    }
-    cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-
-    let max = cand[0].0;
-    let inv_temp = 1.0 / temp;
-    let mut probs: Vec<f32> = cand
-        .iter()
-        .map(|&(v, _)| ((v - max) * inv_temp).exp())
-        .collect();
-    let mut sum: f32 = probs.iter().sum();
-    if !sum.is_finite() || sum <= 0.0 {
-        return cand[0].1 as usize;
-    }
-    for p in &mut probs {
-        *p /= sum;
-    }
-
-    let p = top_p.clamp(0.0, 1.0);
-    if p < 1.0 {
-        let mut cum = 0.0f32;
-        let mut keep = 0usize;
-        for &pr in &probs {
-            cum += pr;
-            keep += 1;
-            if cum >= p {
-                break;
-            }
-        }
-        let keep = keep.max(1);
-        probs.truncate(keep);
-        cand.truncate(keep);
-        sum = probs.iter().sum();
-    }
-
-    let r = rng.next_f32() * sum;
-    let mut acc = 0.0f32;
-    for (idx, &pr) in probs.iter().enumerate() {
-        acc += pr;
-        if r <= acc {
-            return cand[idx].1 as usize;
-        }
-    }
-    cand.last().map(|c| c.1 as usize).unwrap_or(0)
-}
 
 fn write_logits(path: &str, logits: &[f32]) -> Result<(), String> {
     let f = File::create(path).map_err(|e| format!("create {path}: {e}"))?;
@@ -772,6 +582,7 @@ fn parse_args() -> Result<Args, String> {
             "--top-p" | "--topp" => a.top_p = num(&mut it, &arg)?,
             "--seed" => a.seed = num(&mut it, &arg)?,
             "--think" => a.think = true,
+            "--nothink" => a.think = false,
             "--dump-logits" => a.dump_logits = Some(val(&mut it, &arg)?),
             "--print-tokens" => a.print_tokens = true,
             other => return Err(format!("unknown argument: {other}")),
@@ -821,7 +632,8 @@ TÙY CHỌN:
     -p, --prompt <TEXT>      Prompt đơn lẻ (nếu không truyền -p sẽ tự mở Chat)
         --system <TEXT>      System prompt tùy chỉnh
         --chat               Chế độ chat nhiều lượt giữ KV-cache
-        --think              Bật chế độ suy luận <think> của Qwen3
+        --think              Bật chế độ suy luận <think> của Qwen3 [mặc định: bật]
+        --nothink            Tắt chế độ suy luận <think> (trả lời trực tiếp)
     -n, --max-tokens <N>     Số token sinh tối đa mỗi lượt [mặc định: 1024]
     -c, --ctx <N>            Độ dài ngữ cảnh tối đa [mặc định: 4096]
     -t, --threads <N>        Số luồng CPU [mặc định: tự động theo số nhân vật lý]

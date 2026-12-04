@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -51,18 +52,13 @@ fn main() {
         }
     }
 
-    // --- Bước 3: Build binary và embed model ---
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    // Naive: binary path là target/release/novoid-ai
-    let binary_name = "novoid-ai";
-    let binary_path = out_dir.parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .map(|p| p.join(binary_name))
-        .unwrap_or_else(|| PathBuf::from("target/release/").join(binary_name));
+    // --- Bước 3: Embed model nếu binary novoid-ai đã tồn tại ---
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let binary_path = manifest_dir.join("target").join("release").join("novoid-ai");
 
-    if !binary_path.exists() {
-        panic!("Binary not found at: {}", binary_path.display());
+    if !binary_path.is_file() {
+        println!("cargo:warning=Skipping embed (binary not yet built at {})", binary_path.display());
+        return;
     }
 
     let before_size = fs::metadata(&binary_path).map(|m| m.len()).unwrap_or(0);
@@ -71,7 +67,7 @@ fn main() {
     // Copy binary ra temp file de embed (Linux cannot overwrite running exe)
     let embedder_path = Path::new("/tmp").join(format!("novoid-ai-embedder-{}", std::process::id()));
     fs::copy(&binary_path, &embedder_path).expect("Failed to copy embedder");
-    let _ = fs::set_permissions(&embedder_path, std::fs::PermissionsExt::from_mode(0o755));
+    let _ = fs::set_permissions(&embedder_path, fs::Permissions::from_mode(0o755));
 
     // Gọi embedder
     println!("cargo:warning=Embedding model into binary via --embed …");
