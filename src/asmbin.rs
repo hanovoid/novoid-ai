@@ -285,10 +285,20 @@ impl AsmBin {
     /// Loads the model automatically:
     /// 1. If `cli_path` is provided (`-m <path>`), loads from that path.
     /// 2. Else checks if the running executable (`/proc/self/exe`) has an embedded `.asmbin` payload!
-    /// 3. Else falls back to built-in workspace model paths (`models/qwen3-0.6b-q8_0.asmbin`).
+    /// 3. Else falls back to built-in workspace model paths.
     pub fn load_auto(cli_path: Option<&str>) -> Result<Self, String> {
+        Self::load_auto_with_thp(cli_path, false)
+    }
+
+    /// Same as `load_auto`, but copies standalone `.asmbin` files into anonymous
+    /// Transparent Huge Pages (`OwnedRegion`) for steady-state server throughput.
+    pub fn load_auto_resident(cli_path: Option<&str>) -> Result<Self, String> {
+        Self::load_auto_with_thp(cli_path, true)
+    }
+
+    fn load_auto_with_thp(cli_path: Option<&str>, prefer_thp: bool) -> Result<Self, String> {
         if let Some(p) = cli_path {
-            return Self::load_from_path(Path::new(p));
+            return Self::load_from_path_with_thp(Path::new(p), prefer_thp);
         }
 
         // 1. Check /proc/self/exe for embedded model payload
@@ -325,7 +335,7 @@ impl AsmBin {
         }
         for c in &candidates {
             if c.is_file() {
-                return Self::load_from_path(c);
+                return Self::load_from_path_with_thp(c, prefer_thp);
             }
         }
 
@@ -336,6 +346,10 @@ impl AsmBin {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        Self::load_from_path_with_thp(path, false)
+    }
+
+    fn load_from_path_with_thp(path: &Path, prefer_thp: bool) -> Result<Self, String> {
         let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         // Also support loading if user passes an already-embedded binary as `-m`
         if let Some((offset, size)) = inspect_embedded_trailer(&mut f) {
@@ -349,6 +363,13 @@ impl AsmBin {
             .metadata()
             .map_err(|e| format!("stat {}: {e}", path.display()))?
             .len() as usize;
+        if prefer_thp {
+            let owned = OwnedRegion::from_file(&mut f, 0, len)?;
+            return Self::from_storage(
+                ModelStorage::Owned(owned),
+                format!("{} (THP RAM)", path.display()),
+            );
+        }
         let mmap = MmapRegion::map_file(&f, 0, len)?;
         Self::from_mmap(mmap, path.display().to_string())
     }

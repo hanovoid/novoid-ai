@@ -23,7 +23,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct ServerConfig {
     addr: String,
@@ -117,8 +117,8 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cfg = ServerConfig::from_env_and_args()?;
-    eprintln!("[novoid-api] Loading model...");
-    let bin = AsmBin::load_auto(cfg.model_path.as_deref())?;
+    eprintln!("[novoid-api] Loading model (THP RAM)...");
+    let bin = AsmBin::load_auto_resident(cfg.model_path.as_deref())?;
     eprintln!("[novoid-api] Loaded: {}", bin.source_desc);
 
     let bin_ref: &'static AsmBin = Box::leak(Box::new(bin));
@@ -188,15 +188,22 @@ fn handle_connection(mut s: TcpStream, state: Arc<Mutex<EngineState>>) -> io::Re
 
     match (method.as_str(), clean_path) {
         ("OPTIONS", _) => write_cors_preflight(&mut s),
-        ("GET", "/health") => write_json(&mut s, 200, "{\"status\":\"ok\"}"),
+        ("GET", "/health") => {
+            eprintln!("[novoid-api] GET /health -> 200");
+            write_json(&mut s, 200, "{\"status\":\"ok\"}")
+        }
         ("GET", "/v1/models") | ("GET", "/models") => {
+            eprintln!("[novoid-api] GET {clean_path} -> 200");
             let body = "{\"object\":\"list\",\"data\":[{\"id\":\"novoid-ai\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"Novoid Hà\"}]}";
             write_json(&mut s, 200, body)
         }
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
             handle_chat_completions(&mut s, &body, &state)
         }
-        _ => write_json_error(&mut s, 404, "not found"),
+        _ => {
+            eprintln!("[novoid-api] {method} {clean_path} -> 404");
+            write_json_error(&mut s, 404, "not found")
+        }
     }
 }
 
@@ -214,6 +221,7 @@ struct ChatRequest {
     temperature: f32,
     top_p: f32,
     stream: bool,
+    think: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -230,7 +238,10 @@ fn handle_chat_completions(
 ) -> io::Result<()> {
     let req = match parse_chat_request(body) {
         Some(r) if !r.messages.is_empty() => r,
-        _ => return write_json_error(s, 400, "invalid JSON or missing messages[]"),
+        _ => {
+            eprintln!("[novoid-api] POST /v1/chat/completions -> 400 invalid JSON");
+            return write_json_error(s, 400, "invalid JSON or missing messages[]");
+        }
     };
 
     let mut st = state.lock().map_err(|_| io::Error::other("mutex poisoned"))?;
@@ -249,8 +260,16 @@ fn handle_chat_completions(
 
     let ctx_limit = engine.max_seq;
     let max_tokens = req.max_tokens.unwrap_or(*default_max_tokens).max(1);
-    let think = *default_think;
+    let think = if let Some(explicit) = req.think {
+        explicit
+    } else if req.max_tokens.is_some_and(|m| m <= 96) {
+        false
+    } else {
+        *default_think
+    };
     let has_tools = !req.tools.is_empty();
+    let msg_count = req.messages.len();
+    let tool_count = req.tools.len();
 
     let mut msgs = prepare_messages(req.messages, &req.tools);
 
@@ -269,8 +288,20 @@ fn handle_chat_completions(
         }
     }
     if prompt_ids.len() > max_prompt {
-        let keep_from = prompt_ids.len() - max_prompt;
-        prompt_ids.drain(..keep_from);
+        // Preserve system message framing; trim the oversized non-system content instead.
+        if let Some((_, content)) = msgs.iter_mut().rfind(|(r, _)| r != "system" && r != "developer") {
+            let target_chars = (max_prompt.saturating_sub(256)) * 2;
+            let total_chars = content.chars().count();
+            if total_chars > target_chars && target_chars > 64 {
+                let tail: String = content.chars().skip(total_chars - target_chars).collect();
+                *content = format!("[...truncated...]\n{tail}");
+                prompt_ids = build_messages_tokens(tok, &msgs, think, true);
+            }
+        }
+        if prompt_ids.len() > max_prompt {
+            let keep_from = prompt_ids.len() - max_prompt;
+            prompt_ids.drain(..keep_from);
+        }
     }
 
     let prompt_tokens = prompt_ids.len();
@@ -283,7 +314,15 @@ fn handle_chat_completions(
         .count()
         .min(prompt_ids.len().saturating_sub(1));
 
+    let pf_tokens = prompt_tokens - lcp;
+    eprintln!(
+        "[novoid-api] POST /v1/chat/completions stream={} msgs={} tools={} think={} prompt={} (kv_hit={}, prefill={})",
+        req.stream, msg_count, tool_count, think, prompt_tokens, lcp, pf_tokens
+    );
+
+    let t_pf = Instant::now();
     let mut pos = engine.prefill_tokens(pool, scratch, &prompt_ids[lcp..], lcp, Some(logits));
+    let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
     cached_tokens.clear();
     cached_tokens.extend_from_slice(&prompt_ids);
 
@@ -299,7 +338,7 @@ fn handle_chat_completions(
         s.write_all(hdr.as_bytes())?;
 
         let init_chunk = format!(
-            "data: {{\"id\":\"chatcmpl-novoid\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}\n\n"
+            "data: {{\"id\":\"chatcmpl-novoid\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n"
         );
         s.write_all(init_chunk.as_bytes())?;
         s.flush()?;
@@ -307,18 +346,16 @@ fn handle_chat_completions(
 
     let mut history_window: Vec<u32> = Vec::with_capacity(96);
     let mut decoder = StreamDecoder::new();
-    let mut raw_output = String::new();
+    let mut reasoning_output = String::new();
+    let mut visible_output = String::new();
     let mut completion_tokens = 0usize;
+    let mut think_tokens = 0usize;
+    let mut in_think = think;
+    let mut skip_leading_nl = false;
     let mut in_tool_tag = false;
     let mut stream_hold = String::new();
 
-    if think {
-        raw_output.push_str("<think>\n");
-        if req.stream {
-            send_sse_content(s, created, &model_esc, "<think>\n")?;
-        }
-    }
-
+    let t_dec = Instant::now();
     apply_penalties_and_masks(logits, cjk_mask.as_deref(), &history_window, 1.05);
     let mut next = sample(logits, req.temperature, req.top_p, rng) as u32;
 
@@ -330,32 +367,74 @@ fn handle_chat_completions(
         cached_tokens.push(next);
         push_rep_window(tok, &mut history_window, next);
 
-        let piece = if next == THINK_START {
-            "<think>\n".to_string()
+        if next == THINK_START {
+            if !in_think {
+                let tail = decoder.finish();
+                if !tail.is_empty() {
+                    emit_visible_piece(
+                        s,
+                        req.stream,
+                        created,
+                        &model_esc,
+                        has_tools,
+                        &mut in_tool_tag,
+                        &mut stream_hold,
+                        &mut visible_output,
+                        &tail,
+                    )?;
+                }
+                if req.stream && !in_tool_tag && !stream_hold.is_empty() {
+                    send_sse_field(s, created, &model_esc, "content", &stream_hold)?;
+                    stream_hold.clear();
+                }
+                in_think = true;
+            }
+            think_tokens += 1;
         } else if next == THINK_END {
-            "\n</think>\n".to_string()
+            think_tokens += 1;
+            let tail = decoder.finish();
+            if !tail.is_empty() {
+                reasoning_output.push_str(&tail);
+                if req.stream {
+                    send_sse_field(s, created, &model_esc, "reasoning_content", &tail)?;
+                }
+            }
+            in_think = false;
+            skip_leading_nl = true;
         } else {
-            decoder.push(tok.token_bytes(next))
-        };
-
-        if !piece.is_empty() {
-            raw_output.push_str(&piece);
-            if req.stream && !in_tool_tag {
-                if has_tools {
-                    stream_hold.push_str(&piece);
-                    if let Some(idx) = stream_hold.find("<tool_call>") {
-                        let visible = &stream_hold[..idx];
-                        if !visible.is_empty() {
-                            send_sse_content(s, created, &model_esc, visible)?;
-                        }
-                        stream_hold.clear();
-                        in_tool_tag = true;
-                    } else if !might_be_tag_prefix(&stream_hold, "<tool_call>") {
-                        send_sse_content(s, created, &model_esc, &stream_hold)?;
-                        stream_hold.clear();
+            if in_think {
+                think_tokens += 1;
+            }
+            let piece = decoder.push(tok.token_bytes(next));
+            if !piece.is_empty() {
+                if in_think {
+                    reasoning_output.push_str(&piece);
+                    if req.stream {
+                        send_sse_field(s, created, &model_esc, "reasoning_content", &piece)?;
                     }
                 } else {
-                    send_sse_content(s, created, &model_esc, &piece)?;
+                    let text = if skip_leading_nl {
+                        let trimmed = piece.trim_start_matches(['\r', '\n']);
+                        if !trimmed.is_empty() {
+                            skip_leading_nl = false;
+                        }
+                        trimmed
+                    } else {
+                        piece.as_str()
+                    };
+                    if !text.is_empty() {
+                        emit_visible_piece(
+                            s,
+                            req.stream,
+                            created,
+                            &model_esc,
+                            has_tools,
+                            &mut in_tool_tag,
+                            &mut stream_hold,
+                            &mut visible_output,
+                            text,
+                        )?;
+                    }
                 }
             }
         }
@@ -371,21 +450,51 @@ fn handle_chat_completions(
 
     let tail = decoder.finish();
     if !tail.is_empty() {
-        raw_output.push_str(&tail);
-        if req.stream && !in_tool_tag {
-            stream_hold.push_str(&tail);
+        if in_think {
+            reasoning_output.push_str(&tail);
+            if req.stream {
+                let _ = send_sse_field(s, created, &model_esc, "reasoning_content", &tail);
+            }
+        } else {
+            let text = if skip_leading_nl {
+                tail.trim_start_matches(['\r', '\n'])
+            } else {
+                tail.as_str()
+            };
+            if !text.is_empty() {
+                visible_output.push_str(text);
+                if req.stream && !in_tool_tag {
+                    stream_hold.push_str(text);
+                }
+            }
         }
     }
 
+    let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let (clean_text, tool_calls) = if has_tools {
-        extract_tool_calls(&raw_output)
+        extract_tool_calls(&visible_output)
     } else {
-        (raw_output, Vec::new())
+        (visible_output.trim().to_string(), Vec::new())
     };
+
+    let finish_reason = if !tool_calls.is_empty() {
+        "tool_calls"
+    } else if completion_tokens >= max_tokens {
+        "length"
+    } else {
+        "stop"
+    };
+    let total_tokens = prompt_tokens + completion_tokens;
+    let pf_tps = pf_tokens as f64 * 1000.0 / pf_ms.max(0.001);
+    let dec_tps = completion_tokens.saturating_sub(1).max(1) as f64 * 1000.0 / dec_ms.max(0.001);
+    eprintln!(
+        "[novoid-api] done: finish={finish_reason} prefill={pf_tokens}tok/{pf_ms:.0}ms ({pf_tps:.1} tok/s) gen={completion_tokens}tok (think={think_tokens}, out={})/{dec_ms:.0}ms ({dec_tps:.1} tok/s)",
+        completion_tokens.saturating_sub(think_tokens)
+    );
 
     if req.stream {
         if !in_tool_tag && !stream_hold.is_empty() {
-            let _ = send_sse_content(s, created, &model_esc, &stream_hold);
+            let _ = send_sse_field(s, created, &model_esc, "content", &stream_hold);
         }
         for (idx, tc) in tool_calls.iter().enumerate() {
             let tc_chunk = format!(
@@ -396,28 +505,13 @@ fn handle_chat_completions(
             );
             let _ = s.write_all(tc_chunk.as_bytes());
         }
-        let finish_reason = if !tool_calls.is_empty() {
-            "tool_calls"
-        } else if completion_tokens >= max_tokens {
-            "length"
-        } else {
-            "stop"
-        };
         let end_chunk = format!(
-            "data: {{\"id\":\"chatcmpl-novoid\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\ndata: [DONE]\n\n"
+            "data: {{\"id\":\"chatcmpl-novoid\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{total_tokens}}}}}\n\ndata: [DONE]\n\n"
         );
         let _ = s.write_all(end_chunk.as_bytes());
         let _ = s.flush();
         Ok(())
     } else {
-        let finish_reason = if !tool_calls.is_empty() {
-            "tool_calls"
-        } else if completion_tokens >= max_tokens {
-            "length"
-        } else {
-            "stop"
-        };
-        let total_tokens = prompt_tokens + completion_tokens;
         let tool_calls_json = if tool_calls.is_empty() {
             String::new()
         } else {
@@ -434,27 +528,68 @@ fn handle_chat_completions(
                 .collect();
             format!(",\"tool_calls\":[{}]", items.join(","))
         };
+        let reasoning_json = if reasoning_output.trim().is_empty() {
+            String::new()
+        } else {
+            format!(",\"reasoning_content\":\"{}\"", json_escape(reasoning_output.trim()))
+        };
         let content_json = if clean_text.is_empty() && !tool_calls.is_empty() {
             "null".to_string()
         } else {
             format!("\"{}\"", json_escape(&clean_text))
         };
         let resp_body = format!(
-            "{{\"id\":\"chatcmpl-novoid\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{tool_calls_json}}},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{total_tokens}}}}}"
+            "{{\"id\":\"chatcmpl-novoid\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{reasoning_json}{tool_calls_json}}},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{total_tokens}}}}}"
         );
         write_json(s, 200, &resp_body)
     }
 }
 
-fn send_sse_content(
+#[allow(clippy::too_many_arguments)]
+fn emit_visible_piece(
+    s: &mut TcpStream,
+    stream: bool,
+    created: u64,
+    model_esc: &str,
+    has_tools: bool,
+    in_tool_tag: &mut bool,
+    stream_hold: &mut String,
+    visible_output: &mut String,
+    text: &str,
+) -> io::Result<()> {
+    visible_output.push_str(text);
+    if !stream || *in_tool_tag {
+        return Ok(());
+    }
+    if has_tools {
+        stream_hold.push_str(text);
+        if let Some(idx) = stream_hold.find("<tool_call>") {
+            let visible = &stream_hold[..idx];
+            if !visible.is_empty() {
+                send_sse_field(s, created, model_esc, "content", visible)?;
+            }
+            stream_hold.clear();
+            *in_tool_tag = true;
+        } else if !might_be_tag_prefix(stream_hold, "<tool_call>") {
+            send_sse_field(s, created, model_esc, "content", stream_hold)?;
+            stream_hold.clear();
+        }
+    } else {
+        send_sse_field(s, created, model_esc, "content", text)?;
+    }
+    Ok(())
+}
+
+fn send_sse_field(
     s: &mut TcpStream,
     created: u64,
     model_esc: &str,
-    content: &str,
+    field: &str,
+    text: &str,
 ) -> io::Result<()> {
     let chunk = format!(
-        "data: {{\"id\":\"chatcmpl-novoid\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-        json_escape(content)
+        "data: {{\"id\":\"chatcmpl-novoid\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"{field}\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+        json_escape(text)
     );
     s.write_all(chunk.as_bytes())?;
     s.flush()
@@ -470,34 +605,54 @@ fn might_be_tag_prefix(buf: &str, tag: &str) -> bool {
     false
 }
 
-/// Builds a compact system prompt + Qwen3 `<tools>` block so OpenCode's large tool list fits cleanly
-/// inside the 4096-token context window.
+/// Builds a compact system prompt + Qwen3 `<tools>` block so OpenCode's large system prompt
+/// and tool list stay fast to prefill and fit cleanly inside the context window.
 fn prepare_messages(mut msgs: Vec<(String, String)>, tools: &[ToolDef]) -> Vec<(String, String)> {
     let has_sys = msgs.iter().any(|(r, _)| r == "system" || r == "developer");
     if !has_sys {
         msgs.insert(0, ("system".to_string(), DEFAULT_SYSTEM_PROMPT.to_string()));
-    } else if !tools.is_empty() {
-        // OpenCode sends a very large system prompt; trim overly long system prompts to keep room for tools + chat.
+    } else {
         for (r, c) in &mut msgs {
-            if (r == "system" || r == "developer") && c.chars().count() > 1400 {
-                let head: String = c.chars().take(1200).collect();
-                *c = format!("{head}\n[System prompt compacted for 4096-token context]");
+            if r != "system" && r != "developer" {
+                continue;
+            }
+            if !tools.is_empty() && c.chars().count() > 900 {
+                // Keep Novoid AI persona + short workspace/env lines instead of OpenCode's multi-KB prompt.
+                let env_lines: String = c
+                    .lines()
+                    .filter(|line| {
+                        let t = line.trim();
+                        t.starts_with("Working directory:")
+                            || t.starts_with("Platform:")
+                            || t.starts_with("Today's date:")
+                            || t.starts_with("Is directory a git repo:")
+                    })
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if env_lines.is_empty() {
+                    *c = DEFAULT_SYSTEM_PROMPT.to_string();
+                } else {
+                    *c = format!("{DEFAULT_SYSTEM_PROMPT}\n\nEnvironment:\n{env_lines}");
+                }
+            } else if c.chars().count() > 1800 {
+                let head: String = c.chars().take(1500).collect();
+                *c = format!("{head}\n[System prompt compacted]");
             }
         }
     }
 
     if !tools.is_empty() {
         let mut tool_block = String::from(
-            "\n\n# Tools\nYou may call one or more functions to assist with the user query. \
-             Only call a tool when necessary; for simple greetings or questions, reply directly.\n\
-             When calling a function, output ONLY:\n\
-             <tool_call>\n{\"name\": \"<function-name>\", \"arguments\": <args-json>}\n</tool_call>\n\n<tools>\n",
+            "\n\n# Tools\nOnly call a tool when needed to inspect files or run commands; for greetings or general questions, answer directly.\nTo call a tool, output ONLY:\n<tool_call>\n{\"name\":\"<name>\",\"arguments\":{...}}\n</tool_call>\n\n<tools>\n",
         );
+        const MAX_TOOLS_CHARS: usize = 2200;
         for t in tools {
-            tool_block.push_str(&format!(
-                "- {} ({}): {}\n",
-                t.name, t.params_compact, t.description
-            ));
+            let line = format!("- {}({}): {}\n", t.name, t.params_compact, t.description);
+            if tool_block.len() + line.len() > MAX_TOOLS_CHARS {
+                break;
+            }
+            tool_block.push_str(&line);
         }
         tool_block.push_str("</tools>");
         if let Some((_, sys_content)) = msgs
@@ -946,6 +1101,16 @@ fn parse_chat_request(body: &[u8]) -> Option<ChatRequest> {
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let think = root
+        .get("enable_thinking")
+        .or_else(|| root.get("think"))
+        .or_else(|| root.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            root.get("reasoning_effort")
+                .and_then(|v| v.as_str())
+                .map(|s| s != "none")
+        });
 
     let mut messages = Vec::new();
     if let Some(JsonVal::Arr(arr)) = root.get("messages") {
@@ -1003,7 +1168,7 @@ fn parse_chat_request(body: &[u8]) -> Option<ChatRequest> {
                 .next()
                 .unwrap_or("")
                 .chars()
-                .take(100)
+                .take(60)
                 .collect();
             let params_compact = format_params_compact(func.get("parameters"));
             tools.push(ToolDef {
@@ -1019,9 +1184,10 @@ fn parse_chat_request(body: &[u8]) -> Option<ChatRequest> {
         messages,
         tools,
         max_tokens,
-        temperature,
-        top_p,
+        temperature: temperature.max(0.0),
+        top_p: top_p.clamp(0.05, 1.0),
         stream,
+        think,
     })
 }
 

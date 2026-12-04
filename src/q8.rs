@@ -546,6 +546,242 @@ pub fn dot_row_scalar(w: &Q8Mat, r: usize, xq: &[i8], xs: &[f32]) -> f32 {
     lo + hi
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum_m256_ps(v: core::arch::x86_64::__m256) -> f32 {
+    use core::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let sum4 = _mm_add_ps(lo, hi);
+    let sum2 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+    let sum1 = _mm_add_ss(sum2, _mm_shuffle_ps(sum2, sum2, 1));
+    _mm_cvtss_f32(sum1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_row_q8_batch4_avx2(
+    w: &Q8Mat,
+    r: usize,
+    xq_ptrs: [*const i8; 4],
+    xs_ptrs: [*const f32; 4],
+) -> [f32; 4] {
+    use core::arch::x86_64::*;
+    let base = r * w.row_stride;
+    let w_ptr = w.data.as_ptr().add(base);
+    let s_ptr = w_ptr.add(w.k);
+    let k = w.k;
+    let k_128 = k & !127;
+
+    let ones16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+
+    let mut b_q = 0usize;
+    let mut b_idx = 0usize;
+
+    while b_q < k_128 {
+        _mm_prefetch(s_ptr.add(b_q) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(s_ptr.add(b_q + 64) as *const i8, _MM_HINT_T0);
+
+        let scale_w4 = if w.fp16 {
+            let raw64 = core::ptr::read_unaligned(s_ptr.add(b_idx * 2) as *const i64);
+            _mm_cvtph_ps(_mm_cvtsi64_si128(raw64))
+        } else {
+            _mm_loadu_ps(s_ptr.add(b_idx * 4) as *const f32)
+        };
+
+        let sc0 = _mm_mul_ps(scale_w4, _mm_loadu_ps(xs_ptrs[0].add(b_idx)));
+        let sc1 = _mm_mul_ps(scale_w4, _mm_loadu_ps(xs_ptrs[1].add(b_idx)));
+        let sc2 = _mm_mul_ps(scale_w4, _mm_loadu_ps(xs_ptrs[2].add(b_idx)));
+        let sc3 = _mm_mul_ps(scale_w4, _mm_loadu_ps(xs_ptrs[3].add(b_idx)));
+
+        let w0 = _mm256_loadu_si256(w_ptr.add(b_q) as *const __m256i);
+        let w1 = _mm256_loadu_si256(w_ptr.add(b_q + 32) as *const __m256i);
+
+        macro_rules! step2_q8 {
+            ($xq_p:expr, $sc:expr, $acc:ident, $off:expr, $p_lo:expr, $p_hi:expr, $wa:expr, $wb:expr) => {{
+                let x_a = _mm256_loadu_si256($xq_p.add($off) as *const __m256i);
+                let x_b = _mm256_loadu_si256($xq_p.add($off + 32) as *const __m256i);
+                let pa = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_abs_epi8(x_a), _mm256_sign_epi8($wa, x_a)),
+                    ones16,
+                );
+                let pb = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_abs_epi8(x_b), _mm256_sign_epi8($wb, x_b)),
+                    ones16,
+                );
+                let svec = _mm256_set_m128($sc, $sc);
+                $acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pa), _mm256_permute_ps(svec, $p_lo), $acc);
+                $acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pb), _mm256_permute_ps(svec, $p_hi), $acc);
+            }};
+        }
+
+        step2_q8!(xq_ptrs[0], sc0, acc0, b_q, 0x00, 0x55, w0, w1);
+        step2_q8!(xq_ptrs[1], sc1, acc1, b_q, 0x00, 0x55, w0, w1);
+        step2_q8!(xq_ptrs[2], sc2, acc2, b_q, 0x00, 0x55, w0, w1);
+        step2_q8!(xq_ptrs[3], sc3, acc3, b_q, 0x00, 0x55, w0, w1);
+
+        let w2 = _mm256_loadu_si256(w_ptr.add(b_q + 64) as *const __m256i);
+        let w3 = _mm256_loadu_si256(w_ptr.add(b_q + 96) as *const __m256i);
+
+        step2_q8!(xq_ptrs[0], sc0, acc0, b_q + 64, 0xAA, 0xFF, w2, w3);
+        step2_q8!(xq_ptrs[1], sc1, acc1, b_q + 64, 0xAA, 0xFF, w2, w3);
+        step2_q8!(xq_ptrs[2], sc2, acc2, b_q + 64, 0xAA, 0xFF, w2, w3);
+        step2_q8!(xq_ptrs[3], sc3, acc3, b_q + 64, 0xAA, 0xFF, w2, w3);
+
+        b_q += 128;
+        b_idx += 4;
+    }
+
+    while b_q < k {
+        let w0 = _mm256_loadu_si256(w_ptr.add(b_q) as *const __m256i);
+        let sw = if w.fp16 {
+            let raw16 = core::ptr::read_unaligned(s_ptr.add(b_idx * 2) as *const u16) as i32;
+            _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(raw16)))
+        } else {
+            *(s_ptr.add(b_idx * 4) as *const f32)
+        };
+        for (t, acc) in [&mut acc0, &mut acc1, &mut acc2, &mut acc3].into_iter().enumerate() {
+            let x0 = _mm256_loadu_si256(xq_ptrs[t].add(b_q) as *const __m256i);
+            let p0 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_abs_epi8(x0), _mm256_sign_epi8(w0, x0)),
+                ones16,
+            );
+            let sc = _mm256_set1_ps(sw * *xs_ptrs[t].add(b_idx));
+            *acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), sc, *acc);
+        }
+        b_q += 32;
+        b_idx += 1;
+    }
+
+    [
+        hsum_m256_ps(acc0),
+        hsum_m256_ps(acc1),
+        hsum_m256_ps(acc2),
+        hsum_m256_ps(acc3),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_row_q4_0_batch4_avx2(
+    w: &Q8Mat,
+    r: usize,
+    xq_ptrs: [*const i8; 4],
+    xs_ptrs: [*const f32; 4],
+) -> [f32; 4] {
+    use core::arch::x86_64::*;
+    let base = r * w.row_stride;
+    let w_ptr = w.data.as_ptr().add(base);
+    let s_ptr = w_ptr.add(w.k / 2);
+    let k = w.k;
+    let k_128 = k & !127;
+
+    let mask0f = _mm256_set1_epi8(0x0F);
+    let eight = _mm256_set1_epi8(8);
+    let ones16 = _mm256_set1_epi16(1);
+
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+
+    let mut b_x = 0usize;
+    let mut b_p = 0usize;
+    let mut b_idx = 0usize;
+
+    while b_x < k_128 {
+        _mm_prefetch(s_ptr.add(b_p) as *const i8, _MM_HINT_T0);
+
+        let raw64 = core::ptr::read_unaligned(s_ptr.add(b_idx * 2) as *const i64);
+        let scale_w4 = _mm_cvtph_ps(_mm_cvtsi64_si128(raw64));
+
+        let sc0 = _mm_mul_ps(scale_w4, _mm_loadu_ps(xs_ptrs[0].add(b_idx)));
+        let sc1 = _mm_mul_ps(scale_w4, _mm_loadu_ps(xs_ptrs[1].add(b_idx)));
+        let sc2 = _mm_mul_ps(scale_w4, _mm_loadu_ps(xs_ptrs[2].add(b_idx)));
+        let sc3 = _mm_mul_ps(scale_w4, _mm_loadu_ps(xs_ptrs[3].add(b_idx)));
+
+        macro_rules! step2_q4 {
+            ($xq_p:expr, $sc:expr, $acc:ident, $off:expr, $p_lo:expr, $p_hi:expr, $wa:expr, $wb:expr) => {{
+                let x_a = _mm256_loadu_si256($xq_p.add($off) as *const __m256i);
+                let x_b = _mm256_loadu_si256($xq_p.add($off + 32) as *const __m256i);
+                let pa = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_abs_epi8(x_a), _mm256_sign_epi8($wa, x_a)),
+                    ones16,
+                );
+                let pb = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_abs_epi8(x_b), _mm256_sign_epi8($wb, x_b)),
+                    ones16,
+                );
+                let svec = _mm256_set_m128($sc, $sc);
+                $acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pa), _mm256_permute_ps(svec, $p_lo), $acc);
+                $acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pb), _mm256_permute_ps(svec, $p_hi), $acc);
+            }};
+        }
+
+        let pk0 = _mm256_loadu_si256(w_ptr.add(b_p) as *const __m256i);
+        let w0 = _mm256_sub_epi8(_mm256_and_si256(pk0, mask0f), eight);
+        let w1 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(pk0, 4), mask0f), eight);
+
+        step2_q4!(xq_ptrs[0], sc0, acc0, b_x, 0x00, 0x55, w0, w1);
+        step2_q4!(xq_ptrs[1], sc1, acc1, b_x, 0x00, 0x55, w0, w1);
+        step2_q4!(xq_ptrs[2], sc2, acc2, b_x, 0x00, 0x55, w0, w1);
+        step2_q4!(xq_ptrs[3], sc3, acc3, b_x, 0x00, 0x55, w0, w1);
+
+        let pk1 = _mm256_loadu_si256(w_ptr.add(b_p + 32) as *const __m256i);
+        let w2 = _mm256_sub_epi8(_mm256_and_si256(pk1, mask0f), eight);
+        let w3 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(pk1, 4), mask0f), eight);
+
+        step2_q4!(xq_ptrs[0], sc0, acc0, b_x + 64, 0xAA, 0xFF, w2, w3);
+        step2_q4!(xq_ptrs[1], sc1, acc1, b_x + 64, 0xAA, 0xFF, w2, w3);
+        step2_q4!(xq_ptrs[2], sc2, acc2, b_x + 64, 0xAA, 0xFF, w2, w3);
+        step2_q4!(xq_ptrs[3], sc3, acc3, b_x + 64, 0xAA, 0xFF, w2, w3);
+
+        b_x += 128;
+        b_p += 64;
+        b_idx += 4;
+    }
+
+    if b_x < k {
+        let raw32 = core::ptr::read_unaligned(s_ptr.add(b_idx * 2) as *const i32);
+        let scale_w2 = _mm_cvtph_ps(_mm_cvtsi32_si128(raw32));
+        let pk0 = _mm256_loadu_si256(w_ptr.add(b_p) as *const __m256i);
+        let w0 = _mm256_sub_epi8(_mm256_and_si256(pk0, mask0f), eight);
+        let w1 = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(pk0, 4), mask0f), eight);
+
+        for (t, acc) in [&mut acc0, &mut acc1, &mut acc2, &mut acc3].into_iter().enumerate() {
+            let raw_xs = core::ptr::read_unaligned(xs_ptrs[t].add(b_idx) as *const i64);
+            let scale_x2 = _mm_castsi128_ps(_mm_cvtsi64_si128(raw_xs));
+            let sc2 = _mm_mul_ps(scale_w2, scale_x2);
+            let svec = _mm256_set_m128(sc2, sc2);
+            let xq_t = xq_ptrs[t].add(b_x);
+            let x0 = _mm256_loadu_si256(xq_t as *const __m256i);
+            let x1 = _mm256_loadu_si256(xq_t.add(32) as *const __m256i);
+            let p0 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_abs_epi8(x0), _mm256_sign_epi8(w0, x0)),
+                ones16,
+            );
+            let p1 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_abs_epi8(x1), _mm256_sign_epi8(w1, x1)),
+                ones16,
+            );
+            *acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_permute_ps(svec, 0x00), *acc);
+            *acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_permute_ps(svec, 0x55), *acc);
+        }
+    }
+
+    [
+        hsum_m256_ps(acc0),
+        hsum_m256_ps(acc1),
+        hsum_m256_ps(acc2),
+        hsum_m256_ps(acc3),
+    ]
+}
+
 #[inline]
 pub fn dot_row_one(w: &Q8Mat, r: usize, xq: &[i8], xs: &[f32], use_avx2: bool) -> f32 {
     if use_avx2 {
@@ -587,6 +823,77 @@ pub fn compute_rows_range(
     }
     for (idx, dst) in out_slice.iter_mut().enumerate() {
         *dst = dot_row_scalar(w, r0 + idx, xq, xs);
+    }
+}
+
+/// Computes `out_base[b * w.rows + r]` for `r in r0..r1` and `b in 0..batch_n`,
+/// unpacking each weight row once across 4-token sub-batches when AVX2+FMA+F16C is enabled.
+#[inline]
+unsafe fn compute_rows_batch_range(
+    w: &Q8Mat,
+    xq_all: &[i8],
+    xs_all: &[f32],
+    out_base: *mut f32,
+    r0: usize,
+    r1: usize,
+    batch_n: usize,
+    use_avx2: bool,
+) {
+    let k = w.k;
+    let nb = k / 32;
+    let rows = w.rows;
+
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && batch_n >= 4 {
+        let mut r = r0;
+        while r < r1 {
+            let mut b = 0usize;
+            while b + 4 <= batch_n {
+                let xq_ptrs = [
+                    xq_all.as_ptr().add(b * k),
+                    xq_all.as_ptr().add((b + 1) * k),
+                    xq_all.as_ptr().add((b + 2) * k),
+                    xq_all.as_ptr().add((b + 3) * k),
+                ];
+                let xs_ptrs = [
+                    xs_all.as_ptr().add(b * nb),
+                    xs_all.as_ptr().add((b + 1) * nb),
+                    xs_all.as_ptr().add((b + 2) * nb),
+                    xs_all.as_ptr().add((b + 3) * nb),
+                ];
+                let vals = if w.q4 {
+                    dot_row_q4_0_batch4_avx2(w, r, xq_ptrs, xs_ptrs)
+                } else {
+                    dot_row_q8_batch4_avx2(w, r, xq_ptrs, xs_ptrs)
+                };
+                *out_base.add(b * rows + r) = vals[0];
+                *out_base.add((b + 1) * rows + r) = vals[1];
+                *out_base.add((b + 2) * rows + r) = vals[2];
+                *out_base.add((b + 3) * rows + r) = vals[3];
+                b += 4;
+            }
+            while b < batch_n {
+                let xq_b = &xq_all[b * k..(b + 1) * k];
+                let xs_b = &xs_all[b * nb..(b + 1) * nb];
+                let val = if w.q4 {
+                    dot_row_q4_0_avx2(w, r, xq_b, xs_b)
+                } else {
+                    dot_row_q8_avx2(w, r, xq_b, xs_b)
+                };
+                *out_base.add(b * rows + r) = val;
+                b += 1;
+            }
+            r += 1;
+        }
+        return;
+    }
+
+    for r in r0..r1 {
+        for b in 0..batch_n {
+            let xq_b = &xq_all[b * k..(b + 1) * k];
+            let xs_b = &xs_all[b * nb..(b + 1) * nb];
+            *out_base.add(b * rows + r) = dot_row_one(w, r, xq_b, xs_b, use_avx2);
+        }
     }
 }
 
@@ -731,15 +1038,8 @@ impl SharedJob {
                 core::slice::from_raw_parts(self.xs_ptr.load(Ordering::Relaxed), batch_n * nb)
             };
             let out_base = self.out_ptr.load(Ordering::Relaxed);
-            for r in r0..r1 {
-                for b in 0..batch_n {
-                    let xq_b = &xq_all[b * k..(b + 1) * k];
-                    let xs_b = &xs_all[b * nb..(b + 1) * nb];
-                    let val = dot_row_one(&w, r, xq_b, xs_b, use_avx2);
-                    unsafe {
-                        *out_base.add(b * rows + r) = val;
-                    }
-                }
+            unsafe {
+                compute_rows_batch_range(&w, xq_all, xs_all, out_base, r0, r1, batch_n, use_avx2);
             }
         }
     }
@@ -854,16 +1154,17 @@ impl ThreadPool {
             if batch_n == 1 {
                 compute_rows_range(w, xq, xs, out, 0, self.use_avx2);
             } else {
-                for r in 0..w.rows {
-                    for b in 0..batch_n {
-                        out[b * w.rows + r] = dot_row_one(
-                            w,
-                            r,
-                            &xq[b * k..(b + 1) * k],
-                            &xs[b * nb..(b + 1) * nb],
-                            self.use_avx2,
-                        );
-                    }
+                unsafe {
+                    compute_rows_batch_range(
+                        w,
+                        xq,
+                        xs,
+                        out.as_mut_ptr(),
+                        0,
+                        w.rows,
+                        batch_n,
+                        self.use_avx2,
+                    );
                 }
             }
             return;
@@ -914,6 +1215,137 @@ impl Drop for ThreadPool {
         }
         for h in self.workers.drain(..) {
             let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = (bits >> 13) & 0x03FF;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((exp as u16) << 10) | (mant as u16)
+        }
+    }
+
+    #[test]
+    fn batch4_q4_0_matches_scalar() {
+        for &k in &[192usize, 256usize] {
+            let rows = 64usize;
+            let row_stride = (k / 2) + (k / 32) * 2;
+            let mut data = vec![0u8; rows * row_stride];
+            for r in 0..rows {
+                let base = r * row_stride;
+                for i in 0..(k / 2) {
+                    data[base + i] = (((r * 17 + i * 31) % 256) as u8) & 0xFF;
+                }
+                for b in 0..(k / 32) {
+                    let s = ((b + r) % 7 + 1) as f32 * 0.03;
+                    let h = f32_to_f16_bits(s).to_le_bytes();
+                    data[base + k / 2 + b * 2] = h[0];
+                    data[base + k / 2 + b * 2 + 1] = h[1];
+                }
+            }
+            let mat = Q8Mat::new_with_q4(&data, rows, k, true, true);
+            let batch_n = 7usize;
+            let mut xq = vec![0i8; batch_n * k];
+            let mut xs = vec![0.0f32; batch_n * (k / 32)];
+            for b in 0..batch_n {
+                for i in 0..k {
+                    xq[b * k + i] = (((b * 29 + i * 13) % 200) as i32 - 100) as i8;
+                }
+                for blk in 0..(k / 32) {
+                    xs[b * (k / 32) + blk] = 0.05 + (blk as f32) * 0.01 + (b as f32) * 0.005;
+                }
+            }
+            let mut out_pool = vec![0.0f32; batch_n * rows];
+            let mut pool = ThreadPool::new(2);
+            pool.matmul_batch_into(&mat, &xq, &xs, &mut out_pool, batch_n);
+
+            for b in 0..batch_n {
+                for r in 0..rows {
+                    let expected = dot_row_scalar(
+                        &mat,
+                        r,
+                        &xq[b * k..(b + 1) * k],
+                        &xs[b * (k / 32)..(b + 1) * (k / 32)],
+                    );
+                    let got = out_pool[b * rows + r];
+                    assert!(
+                        (got - expected).abs() < 1e-3,
+                        "k={k} b={b} r={r} got={got} expected={expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch4_q8_0_matches_scalar() {
+        for &k in &[160usize, 256usize] {
+            for &fp16 in &[true, false] {
+                let rows = 40usize;
+                let sbytes = if fp16 { 2 } else { 4 };
+                let row_stride = k + (k / 32) * sbytes;
+                let mut data = vec![0u8; rows * row_stride];
+                for r in 0..rows {
+                    let base = r * row_stride;
+                    for i in 0..k {
+                        data[base + i] = (((r * 11 + i * 23) % 200) as i32 - 100) as i8 as u8;
+                    }
+                    for b in 0..(k / 32) {
+                        let s = ((b + r) % 5 + 1) as f32 * 0.02;
+                        if fp16 {
+                            let h = f32_to_f16_bits(s).to_le_bytes();
+                            data[base + k + b * 2] = h[0];
+                            data[base + k + b * 2 + 1] = h[1];
+                        } else {
+                            let f = s.to_le_bytes();
+                            data[base + k + b * 4..base + k + b * 4 + 4].copy_from_slice(&f);
+                        }
+                    }
+                }
+                let mat = Q8Mat::new_with_q4(&data, rows, k, fp16, false);
+                let batch_n = 5usize;
+                let mut xq = vec![0i8; batch_n * k];
+                let mut xs = vec![0.0f32; batch_n * (k / 32)];
+                for b in 0..batch_n {
+                    for i in 0..k {
+                        xq[b * k + i] = (((b * 19 + i * 7) % 180) as i32 - 90) as i8;
+                    }
+                    for blk in 0..(k / 32) {
+                        xs[b * (k / 32) + blk] = 0.04 + (blk as f32) * 0.01;
+                    }
+                }
+                let mut out_pool = vec![0.0f32; batch_n * rows];
+                let mut pool = ThreadPool::new(2);
+                pool.matmul_batch_into(&mat, &xq, &xs, &mut out_pool, batch_n);
+
+                for b in 0..batch_n {
+                    for r in 0..rows {
+                        let expected = dot_row_scalar(
+                            &mat,
+                            r,
+                            &xq[b * k..(b + 1) * k],
+                            &xs[b * (k / 32)..(b + 1) * (k / 32)],
+                        );
+                        let got = out_pool[b * rows + r];
+                        assert!(
+                            (got - expected).abs() < 1e-3,
+                            "k={k} fp16={fp16} b={b} r={r} got={got} expected={expected}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

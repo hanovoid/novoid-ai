@@ -724,14 +724,102 @@ fn read_f32s(d: &[u8], off: usize, n: usize) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn saxpy_f32_avx2(dst: &mut [f32], src: &[f32], alpha: f32) {
+    use core::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let va = _mm256_set1_ps(alpha);
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let d0 = _mm256_loadu_ps(dp.add(i));
+        let d1 = _mm256_loadu_ps(dp.add(i + 8));
+        let d2 = _mm256_loadu_ps(dp.add(i + 16));
+        let d3 = _mm256_loadu_ps(dp.add(i + 24));
+        let s0 = _mm256_loadu_ps(sp.add(i));
+        let s1 = _mm256_loadu_ps(sp.add(i + 8));
+        let s2 = _mm256_loadu_ps(sp.add(i + 16));
+        let s3 = _mm256_loadu_ps(sp.add(i + 24));
+        _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(va, s0, d0));
+        _mm256_storeu_ps(dp.add(i + 8), _mm256_fmadd_ps(va, s1, d1));
+        _mm256_storeu_ps(dp.add(i + 16), _mm256_fmadd_ps(va, s2, d2));
+        _mm256_storeu_ps(dp.add(i + 24), _mm256_fmadd_ps(va, s3, d3));
+        i += 32;
+    }
+    while i + 8 <= n {
+        let d0 = _mm256_loadu_ps(dp.add(i));
+        let s0 = _mm256_loadu_ps(sp.add(i));
+        _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(va, s0, d0));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = alpha.mul_add(*sp.add(i), *dp.add(i));
+        i += 1;
+    }
+}
+
 #[inline]
 fn saxpy_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            unsafe {
+                saxpy_f32_avx2(dst, src, alpha);
+            }
+            return;
+        }
+    }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d = alpha.mul_add(s, *d);
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rmsnorm_sum_avx2(x: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let n = x.len();
+    let xp = x.as_ptr();
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let v0 = _mm256_loadu_ps(xp.add(i));
+        let v1 = _mm256_loadu_ps(xp.add(i + 8));
+        let v2 = _mm256_loadu_ps(xp.add(i + 16));
+        let v3 = _mm256_loadu_ps(xp.add(i + 24));
+        a0 = _mm256_fmadd_ps(v0, v0, a0);
+        a1 = _mm256_fmadd_ps(v1, v1, a1);
+        a2 = _mm256_fmadd_ps(v2, v2, a2);
+        a3 = _mm256_fmadd_ps(v3, v3, a3);
+        i += 32;
+    }
+    let mut sum = 0.0f32;
+    while i < n {
+        let v = *xp.add(i);
+        sum = v.mul_add(v, sum);
+        i += 1;
+    }
+    let s = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+    let hi = _mm256_extractf128_ps(s, 1);
+    let lo = _mm256_castps256_ps128(s);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    _mm_cvtss_f32(s1) + sum
+}
+
 fn rmsnorm_sum(x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { rmsnorm_sum_avx2(x) };
+        }
+    }
     let n = x.len();
     let mut acc = [[0.0f32; 8]; 4];
     let mut i = 0usize;
@@ -837,7 +925,46 @@ fn silu_mul(g: f32, up: f32) -> f32 {
     ((g * num) / (1.0 + e)) * up
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_simd_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut c0 = _mm256_setzero_ps();
+    let mut c1 = _mm256_setzero_ps();
+    let mut c2 = _mm256_setzero_ps();
+    let mut c3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        c0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), c0);
+        c1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), _mm256_loadu_ps(bp.add(i + 8)), c1);
+        c2 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 16)), _mm256_loadu_ps(bp.add(i + 16)), c2);
+        c3 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 24)), _mm256_loadu_ps(bp.add(i + 24)), c3);
+        i += 32;
+    }
+    let mut sum = 0.0f32;
+    while i < n {
+        sum = (*ap.add(i)).mul_add(*bp.add(i), sum);
+        i += 1;
+    }
+    let s = _mm256_add_ps(_mm256_add_ps(c0, c1), _mm256_add_ps(c2, c3));
+    let hi = _mm256_extractf128_ps(s, 1);
+    let lo = _mm256_castps256_ps128(s);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    _mm_cvtss_f32(s1) + sum
+}
+
 fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { dot_f32_simd_avx2(a, b) };
+        }
+    }
     let n = a.len();
     let mut acc = [[0.0f32; 8]; 4];
     let mut i = 0usize;

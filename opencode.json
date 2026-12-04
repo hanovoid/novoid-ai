@@ -1,6 +1,10 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "novoid/novoid-ai",
+  "compaction": {
+    "auto": false,
+    "background": false
+  },
   "provider": {
     "novoid": {
       "npm": "@ai-sdk/openai-compatible",
@@ -13,8 +17,12 @@
         "novoid-ai": {
           "name": "Novoid AI",
           "tool_call": true,
+          "reasoning": true,
+          "interleaved": {
+            "field": "reasoning_content"
+          },
           "limit": {
-            "context": 32768,
+            "context": 200000,
             "output": 1024
           }
         }
