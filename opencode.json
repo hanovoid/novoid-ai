@@ -12,8 +12,9 @@
       "models": {
         "novoid-ai": {
           "name": "Novoid AI",
+          "tool_call": true,
           "limit": {
-            "context": 4096,
+            "context": 32768,
             "output": 1024
           }
         }
