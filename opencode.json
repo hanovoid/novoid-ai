@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "novoid/novoid-ai",
+  "provider": {
+    "novoid": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Novoid AI",
+      "options": {
+        "baseURL": "http://127.0.0.1:8000/v1",
+        "apiKey": "novoid"
+      },
+      "models": {
+        "novoid-ai": {
+          "name": "Novoid AI",
+          "limit": {
+            "context": 4096,
+            "output": 1024
+          }
+        }
+      }
+    }
+  }
+}

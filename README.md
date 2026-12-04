@@ -2,7 +2,7 @@
 
 # ⚡ Novoid AI
 
-**Engine chạy LLM thuần Rust (zero external crates) — nhúng trực tiếp mô hình Qwen3 `.asmbin` vào binary thực thi, hỗ trợ chat tiếng Việt, mặc định bật suy luận `<think>` và tích hợp sẵn OpenAI-compatible HTTP API.**
+**Engine chạy LLM thuần Rust (zero external crates) — nhúng trực tiếp mô hình Qwen3 `.asmbin` vào binary thực thi, hỗ trợ chat tiếng Việt, mặc định bật suy luận `<think>` và tích hợp sẵn OpenAI-compatible HTTP API cho OpenCode.**
 
 [![Rust](https://img.shields.io/badge/Rust-2021-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero_External_Crates-10B981?style=for-the-badge)](Cargo.toml)
@@ -17,8 +17,8 @@
 
 ```mermaid
 flowchart LR
-    User["👤 Người dùng / Client"] -->|"CLI Chat / One-shot"| CLI["⚡ novoid-ai<br/>Pure-Rust LLM.ASM Runner"]
-    Client["💻 HTTP Client (OpenAI SDK / curl)"] -->|"POST /v1/chat/completions (SSE)"| API["🌐 novoid-api<br/>In-RAM HTTP/1.1 Server"]
+    User["👤 Người dùng / OpenCode"] -->|"CLI Chat / One-shot"| CLI["⚡ novoid-ai<br/>Pure-Rust LLM.ASM Runner"]
+    User -->|"OpenAI API (opencode.json)"| API["🌐 novoid-api (:8000)<br/>In-RAM HTTP/1.1 Server (SSE)"]
     CLI --> Engine["🧠 novoid_ai Core<br/>Engine • Q8/Q4 SIMD • BPE • mmap"]
     API --> Engine
     Engine -->|"Zero-copy mmap / MADV_HUGEPAGE"| Model["📦 .asmbin Model (Q4_0 / Q8_0)"]
@@ -42,6 +42,8 @@ flowchart LR
 novoid-ai/
 ├── Cargo.toml              # Crate manifest (zero external dependencies, LTO thin)
 ├── build.rs                # Tự động tải model từ HF (nếu có HF_TOKEN/HF_REPO) & embed khi release
+├── opencode.json           # Cấu hình OpenCode trỏ trực tiếp tới Novoid AI API (http://127.0.0.1:8000/v1)
+├── start-api.sh            # Script build (nếu cần) và khởi chạy novoid-api
 ├── .cargo/config.toml      # Cấu hình rustflags (-C target-cpu=native)
 └── src/
     ├── lib.rs              # Export module lõi, sampler (Top-K/Top-P), prompt builder & DEFAULT_SYSTEM_PROMPT
@@ -68,6 +70,26 @@ novoid-ai/
 
 ---
 
+## 🔌 Kết nối với OpenCode
+
+1. **Khởi động API Server bằng `start-api.sh`:**
+   ```bash
+   ./start-api.sh
+   ```
+   *(Server sẽ lắng nghe tại `http://127.0.0.1:8000/v1`, giữ sẵn model trong RAM và bật `<think>` mặc định. Có thể tắt `<think>` bằng `NOVOID_THINK=0 ./start-api.sh`.)*
+
+2. **Chạy OpenCode tại thư mục dự án (hoặc copy `opencode.json` vào `~/.config/opencode/opencode.json`):**
+   ```bash
+   # Dùng trực tiếp opencode.json trong repo
+   opencode
+
+   # Hoặc copy cấu hình global cho mọi thư mục
+   mkdir -p ~/.config/opencode && cp opencode.json ~/.config/opencode/opencode.json
+   ```
+   File [opencode.json](opencode.json) đã cấu hình sẵn provider `novoid` (`@ai-sdk/openai-compatible`) và model mặc định `novoid/novoid-ai`.
+
+---
+
 ## 🛠️ Build & Chạy Local
 
 1. **Chuẩn bị model `.asmbin`:**
@@ -89,11 +111,7 @@ novoid-ai/
    ./target/release/novoid-ai -p "Xin chào, bạn là ai?" -n 256
    ```
 
-4. **Chạy OpenAI-compatible HTTP API (`novoid-api`):**
-   ```bash
-   ./target/release/novoid-api --addr 127.0.0.1:8000
-   ```
-   Gọi thử qua `curl`:
+4. **Gọi thử API qua `curl`:**
    ```bash
    curl -s -X POST http://127.0.0.1:8000/v1/chat/completions \
      -H "Content-Type: application/json" \
